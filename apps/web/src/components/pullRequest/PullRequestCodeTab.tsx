@@ -843,7 +843,12 @@ function PullRequestCodeTab({
       if (editorPlacements.get(thread.id) === "inline") inlineEditorPaths.add(thread.path);
     }
   }
-  const commentPaths = new Set(pendingComments.map((comment) => comment.path));
+  const pendingCommentsByPath = new Map<string, PendingReviewComment[]>();
+  for (const comment of pendingComments) {
+    const comments = pendingCommentsByPath.get(comment.path);
+    if (comments) comments.push(comment);
+    else pendingCommentsByPath.set(comment.path, [comment]);
+  }
   const reviewFiles: FileDiffMetadata[] = [];
   const visibleFiles: FileDiffMetadata[] = [];
   let testFileCount = 0;
@@ -856,7 +861,7 @@ function PullRequestCodeTab({
     const pinned =
       path === revealRequest?.path ||
       path === linkPath ||
-      commentPaths.has(path) ||
+      pendingCommentsByPath.has(path) ||
       inlineEditorPaths.has(path);
     if (hideTestFiles && testFile && !pinned) {
       hiddenTestFileCount++;
@@ -913,24 +918,7 @@ function PullRequestCodeTab({
   );
   const fileTreeEntries = diffFileTreeEntries(files);
   const threadsByPath = reviewThreadsByPath(detail.reviewThreads);
-  // File membership does not guarantee a rendered hunk for the thread.
-  const placedThreadIds = (() => {
-    const placed = new Set<string>();
-    // Commit diffs use different line coordinates; list conversations separately.
-    if (commit !== null) return placed;
-    for (const file of files) {
-      for (const thread of threadsByPath.get(resolveFileDiffPath(file)) ?? []) {
-        if (
-          editorPlacements.get(thread.id) !== "panel" &&
-          thread.line !== null &&
-          isLineInFileDiff(file, thread.side, thread.line)
-        ) {
-          placed.add(thread.id);
-        }
-      }
-    }
-    return placed;
-  })();
+  const placedThreadIds = new Set<string>();
 
   const imageRevision = commit ?? detail.headSha;
   const rawFileUrl = sourceControlClients.find(detail.provider)?.rawFileUrl;
@@ -977,13 +965,20 @@ function PullRequestCodeTab({
       return created;
     };
 
-    for (const thread of threadsByPath.get(path) ?? []) {
-      if (thread.line === null || !placedThreadIds.has(thread.id)) continue;
-      groupAt(thread.side, thread.line).threads.push(thread);
-    }
+    // Commit diffs use different line coordinates; list conversations separately.
     if (commit === null) {
-      for (const comment of pendingComments) {
-        if (comment.path !== path) continue;
+      for (const thread of threadsByPath.get(path) ?? []) {
+        if (
+          thread.line === null ||
+          editorPlacements.get(thread.id) === "panel" ||
+          !isLineInFileDiff(fileDiff, thread.side, thread.line)
+        ) {
+          continue;
+        }
+        groupAt(thread.side, thread.line).threads.push(thread);
+        placedThreadIds.add(thread.id);
+      }
+      for (const comment of pendingCommentsByPath.get(path) ?? []) {
         const anchor = getReviewPositionAnchor(comment.position);
         groupAt(anchor.side, anchor.line).pending.push(comment);
       }

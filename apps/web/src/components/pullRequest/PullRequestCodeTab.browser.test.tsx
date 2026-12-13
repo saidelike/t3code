@@ -12,6 +12,8 @@ import "~/index.css";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 
+type PageLayout = "short" | "long" | "mixed";
+
 const diffAtoms = await vi.hoisted(async () => {
   const { AsyncResult, Atom } = await import("effect/reactivity");
   const filePatch = (path: string, addition = "after()") =>
@@ -35,17 +37,24 @@ const diffAtoms = await vi.hoisted(async () => {
     truncated: false,
     nextCursor: null,
   };
-  const pagedDiffAtom = Atom.family((shortPages: boolean) => {
+  const pagedDiffAtom = Atom.family((layout: PageLayout) => {
+    const shortPages = layout === "short";
     const pages: Record<string, PullRequestDiffResult> = {
       first: {
-        patch: Array.from({ length: shortPages ? 2 : 40 }, (_, index) =>
-          filePatch(index === 1 ? "early-1.test.ts" : `early-${index}.ts`),
-        ).join(""),
+        patch:
+          layout === "mixed"
+            ? filePatch("a.ts")
+            : Array.from({ length: shortPages ? 2 : 40 }, (_, index) =>
+                filePatch(index === 1 ? "early-1.test.ts" : `early-${index}.ts`),
+              ).join(""),
         truncated: true,
         nextCursor: "page-2",
       },
       "page-2": {
-        patch: (shortPages ? filePatch("late.ts") : "") + filePatch("late.test.ts"),
+        patch:
+          layout === "mixed"
+            ? "Patch in an unsupported format"
+            : (shortPages ? filePatch("late.ts") : "") + filePatch("late.test.ts"),
         truncated: false,
         nextCursor: null,
       },
@@ -104,8 +113,7 @@ const {
 } = diffAtoms;
 
 const mocks = vi.hoisted(() => ({
-  paged: false,
-  shortPages: false,
+  pageLayout: null as PageLayout | null,
   withTestFile: false,
   onlyTestFiles: false,
   whitespaceOnly: false,
@@ -161,7 +169,9 @@ vi.mock(import("~/state/pullRequests"), async (original) => {
       ...actual.pullRequestEnvironment,
       diff: (({ input }: { input: { cursor?: string; commit?: string } }) => {
         mocks.diffCommits.push(input.commit);
-        if (mocks.paged) return pagedDiffAtom(mocks.shortPages)(input.cursor ?? "first");
+        if (mocks.pageLayout !== null) {
+          return pagedDiffAtom(mocks.pageLayout)(input.cursor ?? "first");
+        }
         if (mocks.onlyTestFiles) return onlyTestFilesDiffAtom;
         if (mocks.whitespaceOnly) return whitespaceOnlyDiffAtom;
         if (mocks.withLeadingSpaceFile) return leadingSpaceDiffAtom;
@@ -227,8 +237,7 @@ const detail: PullRequestDetailView = {
 
 function setup({ paged }: { paged: boolean }) {
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
-  mocks.paged = paged;
-  mocks.shortPages = false;
+  mocks.pageLayout = paged ? "long" : null;
   mocks.withTestFile = false;
   mocks.onlyTestFiles = false;
   mocks.whitespaceOnly = false;
@@ -259,14 +268,13 @@ const tabIn =
       reference={tabDetail}
       detail={{
         ...tabDetail,
-        changedFiles: mocks.paged
-          ? mocks.shortPages
-            ? 4
-            : 41
-          : mocks.withLeadingSpaceFile
-            ? 2
-            : 1,
-        capabilities: { ...tabDetail.capabilities, viewedFiles: "host" },
+        changedFiles:
+          mocks.pageLayout === null
+            ? mocks.withLeadingSpaceFile
+              ? 2
+              : 1
+            : { short: 4, long: 41, mixed: 2 }[mocks.pageLayout],
+        capabilities: { viewedFiles: "host", ...tabDetail.capabilities },
       }}
       selectedCommitOid={null}
       onSelectedCommitChange={() => {}}
@@ -388,10 +396,17 @@ it("hides viewed files and shows them again", async () => {
 it("offers Hide viewed files before the first viewed file loads and keeps it available while on", async () => {
   const { tab } = setup({ paged: true });
   mocks.viewedPaths = new Set(["late.test.ts"]);
-  await using screen = await render(tab(0), { container: pagedContainer() });
+  const environmentViewed = {
+    ...detail,
+    capabilities: { ...detail.capabilities, viewedFiles: "environment" as const },
+  };
+  await using screen = await render(tab(0, null, undefined, undefined, environmentViewed), {
+    container: pagedContainer(),
+  });
   await expect.element(screen.getByText("early-0.ts", { exact: true }).first()).toBeVisible();
   await expect.element(screen.getByText("late.test.ts", { exact: true })).not.toBeInTheDocument();
 
+  await expect.element(screen.getByText("0+ / 41", { exact: true })).toBeVisible();
   const hideViewed = screen.getByRole("button", { name: "Hide viewed files" });
   await hideViewed.click();
   await expect.element(hideViewed).toHaveAttribute("aria-pressed", "true");
@@ -416,7 +431,7 @@ it("marks a Shift-clicked range viewed after the first file of it was hidden", a
     .nth(1)
     .click({ modifiers: ["Shift"] });
 
-  await expect.element(screen.getByText("early-11.ts", { exact: true })).not.toBeInTheDocument();
+  expect(mocks.viewedPaths).toContain("early-11.ts");
 });
 
 const reviewComment = {
@@ -427,8 +442,9 @@ const reviewComment = {
   url: null,
 };
 
-it("keeps an open conversation expanded when every file is hidden", async () => {
-  const { tab } = setup({ paged: false });
+it("keeps an open conversation expanded when filtering leaves only a raw patch", async () => {
+  const { tab } = setup({ paged: true });
+  mocks.pageLayout = "mixed";
   mocks.viewedPaths = new Set(["a.ts"]);
   const threadDetail: PullRequestDetailView = {
     ...detail,
@@ -447,39 +463,43 @@ it("keeps an open conversation expanded when every file is hidden", async () => 
   await using screen = await render(tab(0, null, undefined, undefined, threadDetail), {
     container: pagedContainer(),
   });
+  const rawPatch = screen.getByText("Patch in an unsupported format", { exact: true });
+  await expect.element(rawPatch).toBeVisible();
   await screen.getByRole("button", { name: /Conversations not on the current diff/ }).click();
   await screen.getByRole("button", { name: /Resolved.*1 comment/ }).click();
   const comment = screen.getByText(reviewComment.body, { exact: true });
   await expect.element(comment).toBeVisible();
 
   await screen.getByRole("button", { name: "Hide viewed files" }).click();
-  await expect.element(screen.getByText("All files are hidden.")).toBeVisible();
+  await expect.element(screen.getByRole("checkbox", { name: "Viewed" })).not.toBeInTheDocument();
+  await expect.element(rawPatch).toBeVisible();
   await expect.element(comment).toBeVisible();
 });
+
+const replyingDetail: PullRequestDetailView = {
+  ...detail,
+  capabilities: {
+    ...detail.capabilities,
+    review: { inlineComment: false, reply: true, resolve: false, verdicts: [] },
+  },
+  viewerPermissions: { ...detail.viewerPermissions, comment: true },
+  reviewThreads: [
+    {
+      id: "thread",
+      path: "a.ts",
+      line: 1,
+      side: "right",
+      isResolved: false,
+      isOutdated: false,
+      comments: [reviewComment],
+    },
+  ],
+};
 
 it("keeps a viewed file in the diff while replying to its inline conversation", async () => {
   const { tab } = setup({ paged: false });
   mocks.viewedPaths = new Set(["a.ts"]);
-  const threadDetail: PullRequestDetailView = {
-    ...detail,
-    capabilities: {
-      ...detail.capabilities,
-      review: { inlineComment: false, reply: true, resolve: false, verdicts: [] },
-    },
-    viewerPermissions: { ...detail.viewerPermissions, comment: true },
-    reviewThreads: [
-      {
-        id: "thread",
-        path: "a.ts",
-        line: 1,
-        side: "right",
-        isResolved: false,
-        isOutdated: false,
-        comments: [reviewComment],
-      },
-    ],
-  };
-  await using screen = await render(tab(0, null, undefined, undefined, threadDetail), {
+  await using screen = await render(tab(0, null, undefined, undefined, replyingDetail), {
     container: pagedContainer(),
   });
   await screen.getByRole("button", { name: "Expand diff" }).click();
@@ -489,8 +509,43 @@ it("keeps a viewed file in the diff while replying to its inline conversation", 
 
   await screen.getByRole("button", { name: "Hide viewed files" }).click();
   await expect.element(reply).toHaveValue("Yes, we still need it.");
+  const viewed = screen.getByRole("checkbox", { name: "Viewed" });
+  viewed.element().focus();
+  await userEvent.keyboard(" ");
+  await expect.element(viewed).not.toBeChecked();
+  viewed.element().focus();
+  await userEvent.keyboard(" ");
+  await expect.element(viewed).toBeChecked();
+  await expect.element(reply).toHaveValue("Yes, we still need it.");
   await screen.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect.element(screen.getByText("All files are hidden.")).toBeVisible();
+});
+
+it("keeps a reply in the Conversations panel until it closes", async () => {
+  const { tab } = setup({ paged: false });
+  mocks.viewedPaths = new Set(["a.ts"]);
+  await using screen = await render(tab(0, null, undefined, undefined, replyingDetail), {
+    container: pagedContainer(),
+  });
+  const hideViewed = screen.getByRole("button", { name: "Hide viewed files" });
+  const conversations = screen.getByRole("button", {
+    name: /Conversations not on the current diff/,
+  });
+  await hideViewed.click();
+  await conversations.click();
+  await screen.getByRole("button", { name: "Reply", exact: true }).click();
+
+  const reply = screen.getByRole("textbox", { name: "Reply to this conversation" });
+  await reply.fill("Yes, we still need it.");
+  await expect.element(reply).toHaveFocus();
+  await expect.element(screen.getByText("All files are hidden.")).toBeVisible();
+
+  await hideViewed.click();
+  await expect.element(conversations).toHaveAttribute("aria-expanded", "true");
+  await expect.element(reply).toHaveValue("Yes, we still need it.");
+  await expect.element(screen.getByRole("button", { name: "Expand diff" })).toBeVisible();
+  await screen.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.element(conversations).not.toBeInTheDocument();
 });
 
 // regression: #42199 an agent's push re-keyed every file and dropped the comment being typed

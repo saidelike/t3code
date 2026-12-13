@@ -43,56 +43,76 @@ import {
 } from "./PullRequestMarkdownTextarea";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-interface UnsentReply {
+type ReviewEditorPlacement = "inline" | "panel";
+
+interface ReviewThreadDraft {
   readonly text: string;
   readonly open: boolean;
   readonly edit?: { readonly id: string; readonly text: string } | null;
 }
-const NO_REPLY: UnsentReply = { text: "", open: false };
-// The diff viewer remounts a file's conversations when a push re-keys it, so drafts live outside.
-// A send that finishes after such a remount clears the reply the new card shows.
-const unsentReplies = new Map<string, UnsentReply>();
-const unsentReplyListeners = new Set<() => void>();
-let openReviewDrafts: ReadonlySet<string> = new Set();
 
-export function reviewThreadDraftKey(
-  environmentId: EnvironmentId,
-  reference: PullRequestRef,
-  threadId: string,
-) {
+interface ReviewDraftScope {
+  readonly drafts: Map<string, ReviewThreadDraft>;
+  placements: ReadonlyMap<string, ReviewEditorPlacement>;
+}
+
+const NO_DRAFT: ReviewThreadDraft = { text: "", open: false };
+const NO_PLACEMENTS: ReadonlyMap<string, ReviewEditorPlacement> = new Map();
+// The diff viewer remounts conversations when a push re-keys their file.
+const reviewDrafts = new Map<string, ReviewDraftScope>();
+const draftListeners = new Map<string, Set<() => void>>();
+
+function reviewDraftScopeKey(environmentId: EnvironmentId, reference: PullRequestRef) {
   return JSON.stringify([
     environmentId,
     reference.projectId,
     reference.host ?? null,
     reference.repository,
     reference.number,
-    threadId,
   ]);
 }
 
-export function useOpenReviewDrafts() {
-  return useSyncExternalStore(subscribeUnsentReplies, () => openReviewDrafts);
+function subscribeReviewDrafts(scopeKey: string, listener: () => void) {
+  const listeners = draftListeners.get(scopeKey) ?? new Set();
+  draftListeners.set(scopeKey, listeners);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) draftListeners.delete(scopeKey);
+  };
 }
 
-const subscribeUnsentReplies = (listener: () => void) => {
-  unsentReplyListeners.add(listener);
-  return () => {
-    unsentReplyListeners.delete(listener);
-  };
-};
-const keepUnsentReply = (key: string, change: Partial<UnsentReply>) => {
-  const next = { ...(unsentReplies.get(key) ?? NO_REPLY), ...change };
-  if (next.text === "" && !next.open && !next.edit) unsentReplies.delete(key);
-  else unsentReplies.set(key, next);
-  const isOpen = next.open || next.edit != null;
-  if (openReviewDrafts.has(key) !== isOpen) {
-    const drafts = new Set(openReviewDrafts);
-    if (isOpen) drafts.add(key);
-    else drafts.delete(key);
-    openReviewDrafts = drafts;
+export function useReviewEditorPlacements(environmentId: EnvironmentId, reference: PullRequestRef) {
+  const scopeKey = reviewDraftScopeKey(environmentId, reference);
+  return useSyncExternalStore(
+    (listener) => subscribeReviewDrafts(scopeKey, listener),
+    () => reviewDrafts.get(scopeKey)?.placements ?? NO_PLACEMENTS,
+  );
+}
+
+function updateReviewDraft(
+  scopeKey: string,
+  threadId: string,
+  openedAt: ReviewEditorPlacement,
+  change: Partial<ReviewThreadDraft>,
+) {
+  const scope = reviewDrafts.get(scopeKey) ?? { drafts: new Map(), placements: NO_PLACEMENTS };
+  const next = { ...(scope.drafts.get(threadId) ?? NO_DRAFT), ...change };
+  if (next.text === "" && !next.open && !next.edit) scope.drafts.delete(threadId);
+  else scope.drafts.set(threadId, next);
+
+  const previousPlacement = scope.placements.get(threadId);
+  const placement = next.open || next.edit != null ? (previousPlacement ?? openedAt) : undefined;
+  if (placement !== previousPlacement) {
+    const placements = new Map(scope.placements);
+    if (placement === undefined) placements.delete(threadId);
+    else placements.set(threadId, placement);
+    scope.placements = placements;
   }
-  for (const listener of unsentReplyListeners) listener();
-};
+  if (scope.drafts.size === 0) reviewDrafts.delete(scopeKey);
+  else reviewDrafts.set(scopeKey, scope);
+  draftListeners.get(scopeKey)?.forEach((listener) => listener());
+}
 
 const CARD_CLASS =
   "mx-3 my-2 rounded-xl border border-border/70 bg-background p-3 text-sm shadow-sm";
@@ -288,17 +308,19 @@ export function ReviewThreadCard({
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(hidden !== undefined || !thread.isResolved);
-  const replyKey = reviewThreadDraftKey(environmentId, reference, thread.id);
+  const scopeKey = reviewDraftScopeKey(environmentId, reference);
+  const getDraft = () => reviewDrafts.get(scopeKey)?.drafts.get(thread.id) ?? NO_DRAFT;
   const {
     text: reply,
     open: replying,
     edit,
-  } = useSyncExternalStore(subscribeUnsentReplies, () => unsentReplies.get(replyKey) ?? NO_REPLY);
-  const setReply = (text: string) => keepUnsentReply(replyKey, { text });
-  const setReplying = (open: boolean) => keepUnsentReply(replyKey, { open });
+  } = useSyncExternalStore((listener) => subscribeReviewDrafts(scopeKey, listener), getDraft);
+  const updateDraft = (change: Partial<ReviewThreadDraft>) =>
+    updateReviewDraft(scopeKey, thread.id, hidden === undefined ? "panel" : "inline", change);
+  const setReply = (text: string) => updateDraft({ text });
+  const setReplying = (open: boolean) => updateDraft({ open });
   const editingId = edit?.id ?? null;
-  const setEdit = (next: { id: string; text: string } | null) =>
-    keepUnsentReply(replyKey, { edit: next });
+  const setEdit = (next: { id: string; text: string } | null) => updateDraft({ edit: next });
   const [savingEdit, setSavingEdit] = useState(false);
   const sendingRef = useRef(false);
   const replyRef = useRef<HTMLTextAreaElement>(null);
@@ -327,7 +349,7 @@ export function ReviewThreadCard({
           : previous,
       );
       // A remounted card may hold a newer draft than the one this save sent.
-      const current = unsentReplies.get(replyKey)?.edit;
+      const current = getDraft().edit;
       if (current?.id === commentId && current.text === body) setEdit(null);
     }
   };
@@ -349,8 +371,7 @@ export function ReviewThreadCard({
           }
         : previous,
     );
-    setReply("");
-    setReplying(false);
+    updateDraft({ text: "", open: false });
   };
   const loadMore = async () => {
     if (nextCommentsCursor === null || loadingMore) return;

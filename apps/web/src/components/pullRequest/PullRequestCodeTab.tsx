@@ -146,9 +146,8 @@ import {
   InlineReviewThreads,
   PendingReviewCommentCard,
   ReviewThreadCard,
-  reviewThreadDraftKey,
   toViewerSide,
-  useOpenReviewDrafts,
+  useReviewEditorPlacements,
 } from "./PullRequestReviewAnnotation";
 import { pullRequestCompletionScope } from "./PullRequestMarkdownTextarea";
 import { getFileViewedRange, isLineInFileDiff } from "./pullRequestDiff.logic";
@@ -835,40 +834,61 @@ function PullRequestCodeTab({
     readonly path: string;
   } | null>(null);
   const linkPath = pendingLinkPath ?? (revealedLink?.scope === scopeKey ? revealedLink.path : null);
-  const testFileCount = loadedFiles.filter((file) =>
-    isTestChangedFile(resolveFileDiffPath(file)),
-  ).length;
-  const openReviewDrafts = useOpenReviewDrafts();
-  const commentPaths = new Set(pendingComments.map((comment) => comment.path));
-  if ((hideTestFiles || hideViewedFiles) && openReviewDrafts.size > 0) {
+  const editorPlacements = useReviewEditorPlacements(environmentId, reference);
+  const inlineEditorPaths = new Set(draft === null ? [] : [draft.path]);
+  if (commit === null && editorPlacements.size > 0) {
     for (const thread of detail.reviewThreads) {
-      if (openReviewDrafts.has(reviewThreadDraftKey(environmentId, reference, thread.id))) {
-        commentPaths.add(thread.path);
-      }
+      if (editorPlacements.get(thread.id) === "inline") inlineEditorPaths.add(thread.path);
     }
   }
-  const isPinned = (path: string) =>
-    path === revealRequest?.path ||
-    path === linkPath ||
-    path === draft?.path ||
-    commentPaths.has(path);
-  const reviewFiles = hideTestFiles
-    ? loadedFiles.filter((file) => {
-        const path = resolveFileDiffPath(file);
-        return isPinned(path) || !isTestChangedFile(path);
-      })
-    : loadedFiles;
-  const hiddenTestFileCount = loadedFiles.length - reviewFiles.length;
-  const viewedFileCount = reviewFiles.filter((file) =>
-    isFileViewed(resolveFileDiffPath(file)),
-  ).length;
-  const files = hideViewedFiles
-    ? reviewFiles.filter((file) => {
-        const path = resolveFileDiffPath(file);
-        return isPinned(path) || !isFileViewed(path);
-      })
-    : reviewFiles;
+  const commentPaths = new Set(pendingComments.map((comment) => comment.path));
+  const reviewFiles: FileDiffMetadata[] = [];
+  const visibleFiles: FileDiffMetadata[] = [];
+  let testFileCount = 0;
+  let hiddenTestFileCount = 0;
+  let viewedFileCount = 0;
+  for (const file of loadedFiles) {
+    const path = resolveFileDiffPath(file);
+    const testFile = isTestChangedFile(path);
+    if (testFile) testFileCount++;
+    const pinned =
+      path === revealRequest?.path ||
+      path === linkPath ||
+      commentPaths.has(path) ||
+      inlineEditorPaths.has(path);
+    if (hideTestFiles && testFile && !pinned) {
+      hiddenTestFileCount++;
+      continue;
+    }
+    reviewFiles.push(file);
+    const viewed = isFileViewed(path);
+    if (viewed) viewedFileCount++;
+    if (hideViewedFiles && (!viewed || pinned)) visibleFiles.push(file);
+  }
+  const files = hideViewedFiles ? visibleFiles : reviewFiles;
   const nextCursor = loadedSlices.at(-1)?.nextCursor ?? null;
+  const reportedFileCount = selectedCommit ? selectedCommit.changedFiles : detail.changedFiles;
+  const scopeFileCount = hideTestFiles ? 0 : (reportedFileCount ?? 0);
+  const fileCount = Math.max(scopeFileCount, reviewFiles.length);
+  const fileCountSuffix =
+    nextCursor !== null && (scopeFileCount === 0 || scopeFileCount < fileCount) ? "+" : "";
+  const usePullRequestViewedCount =
+    viewedFilesStore === "host" &&
+    commit === null &&
+    !hideTestFiles &&
+    filesViewed.viewedCount <= fileCount;
+  const viewedCount = usePullRequestViewedCount ? filesViewed.viewedCount : viewedFileCount;
+  const viewedCountSuffix =
+    !usePullRequestViewedCount &&
+    (nextCursor !== null || reviewFiles.length < fileCount) &&
+    viewedCount < filesViewed.viewedCount
+      ? "+"
+      : "";
+  const canHideViewedFiles =
+    filesViewedEnabled &&
+    (hideViewedFiles ||
+      viewedFileCount > 0 ||
+      (nextCursor !== null && filesViewed.viewedCount > 0));
   const draftFile =
     draft === null
       ? undefined
@@ -898,7 +918,11 @@ function PullRequestCodeTab({
     if (commit !== null) return placed;
     for (const file of files) {
       for (const thread of threadsByPath.get(resolveFileDiffPath(file)) ?? []) {
-        if (thread.line !== null && isLineInFileDiff(file, thread.side, thread.line)) {
+        if (
+          editorPlacements.get(thread.id) !== "panel" &&
+          thread.line !== null &&
+          isLineInFileDiff(file, thread.side, thread.line)
+        ) {
           placed.add(thread.id);
         }
       }
@@ -1036,20 +1060,9 @@ function PullRequestCodeTab({
     nextCursor === null
       ? parsedSlices.flatMap((parsed) => (parsed?.kind === "raw" ? [parsed] : []))
       : [];
-  const rawSlicesView =
-    files.length === 0 && rawSlices.length > 0 ? (
-      <div className="space-y-4 px-4 py-5">
-        {rawSlices.map((slice) => (
-          <div key={`${slice.reason}:${slice.text.slice(0, 64)}`} className="space-y-2">
-            <p className="text-xs text-muted-foreground">{messages(slice.reason)}</p>
-            <pre className="whitespace-pre-wrap break-words font-mono text-xs">{slice.text}</pre>
-          </div>
-        ))}
-      </div>
-    ) : null;
-  const unstructured =
+  const rawPatches =
     rawSlices.length === 0 ? null : (
-      <div className="space-y-4 border-t border-border/60 px-4 py-5">
+      <div className="space-y-4 px-4 py-5">
         {rawSlices.map((slice) => (
           <div key={`${slice.reason}:${slice.text.slice(0, 64)}`} className="space-y-2">
             <p className="text-xs text-muted-foreground">{messages(slice.reason)}</p>
@@ -1060,7 +1073,10 @@ function PullRequestCodeTab({
     );
 
   const foldsAsViewed = (path: string) =>
-    filesViewedEnabled && isFileViewed(path) && !isFileViewedStale(path);
+    filesViewedEnabled &&
+    isFileViewed(path) &&
+    !isFileViewedStale(path) &&
+    !inlineEditorPaths.has(path);
   const items: CodeViewDiffItem<ReviewAnnotationGroup>[] = annotatedFiles.map(
     ({ fileKey, foldKey, path, fileDiff, annotations, annotationsVersion }) => {
       const group = foldGroup(path);
@@ -1145,6 +1161,7 @@ function PullRequestCodeTab({
       const path = resolveFileDiffPath(file);
       // A commit's diff names that commit's version of the file, not the head's.
       setViewed(path, viewed, commit === null ? file.newObjectId : undefined);
+      if (viewed && inlineEditorPaths.has(path)) continue;
       const collapsed = foldGroup(path).override === null ? undefined : viewed;
       setFoldChoices(path, (current) =>
         withFileDiffFold(current, buildFileDiffFoldKey(file), collapsed),
@@ -1519,23 +1536,6 @@ function PullRequestCodeTab({
   );
 
   const scopeLabel = selectedCommit ? selectedCommit.messageHeadline : gt`All commits`;
-  const reportedFileCount = selectedCommit ? selectedCommit.changedFiles : detail.changedFiles;
-  const scopeFileCount = hideTestFiles ? 0 : (reportedFileCount ?? 0);
-  const fileCount = Math.max(scopeFileCount, reviewFiles.length);
-  const fileCountSuffix =
-    nextCursor !== null && (scopeFileCount === 0 || scopeFileCount < fileCount) ? "+" : "";
-  const usePullRequestViewedCount =
-    viewedFilesStore === "host" &&
-    commit === null &&
-    !hideTestFiles &&
-    filesViewed.viewedCount <= fileCount;
-  const viewedCount = usePullRequestViewedCount ? filesViewed.viewedCount : viewedFileCount;
-  const viewedCountSuffix =
-    !usePullRequestViewedCount &&
-    (nextCursor !== null || reviewFiles.length < fileCount) &&
-    viewedCount < filesViewed.viewedCount
-      ? "+"
-      : "";
   const hiddenTestFilesLabel =
     hiddenTestFileCount > 0
       ? gt`${plural(
@@ -1888,7 +1888,7 @@ function PullRequestCodeTab({
             <FlaskConicalOffIcon className="size-3.5" />
           </FileFilterToggle>
         ) : null}
-        {filesViewedEnabled && (viewedCount > 0 || hideViewedFiles) ? (
+        {canHideViewedFiles ? (
           <FileFilterToggle
             hideLabel={gt`Hide viewed files`}
             showLabel={gt`Show viewed files`}
@@ -1986,21 +1986,6 @@ function PullRequestCodeTab({
     revealLink();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- retries the reveal as diff pages and viewer items arrive
   }, [revealUrl, pendingLinkPath, canLoadNextSlice, items]);
-  const withToolbar = (body: ReactNode, conversations?: ReactNode) => (
-    <PullRequestCodeLayout toolbar={toolbar} conversations={conversations}>
-      {/* Keyed so the diff replaces this node: a reused one keeps focus without its tabIndex. */}
-      <div
-        key="status"
-        ref={scrollerRef}
-        tabIndex={-1}
-        data-workspace-focus-default
-        className="min-h-0 flex-1 overflow-auto outline-none"
-      >
-        {body}
-      </div>
-    </PullRequestCodeLayout>
-  );
-
   const term = changeRequestTermKind(sourceControlClients.get(detail.provider).changeRequest);
   const diffLoading = (
     <DiffPanelLoadingState
@@ -2014,27 +1999,53 @@ function PullRequestCodeTab({
       )} diff...`}
     />
   );
-  if (diffQuery.isPending && loadedSlices.length === 0) {
-    return withToolbar(diffLoading);
-  }
-
-  if (diffQuery.error && loadedSlices.length === 0) {
-    return withToolbar(
-      <PullRequestDiffUnavailableState
-        error={diffQuery.error}
-        provider={detail.provider}
-        url={detail.url}
-        threadRef={threadRef}
-        onRetry={() => diffQuery.refresh()}
-      />,
+  const exhausted = items.length === 0 && nextCursor === null;
+  const status = (() => {
+    if (loadedSlices.length === 0) {
+      if (diffQuery.isPending) return diffLoading;
+      if (diffQuery.error !== null) {
+        return (
+          <PullRequestDiffUnavailableState
+            error={diffQuery.error}
+            provider={detail.provider}
+            url={detail.url}
+            threadRef={threadRef}
+            onRetry={() => diffQuery.refresh()}
+          />
+        );
+      }
+    }
+    if (!exhausted) return workerPoolReady ? null : diffLoading;
+    if (rawPatches !== null) return rawPatches;
+    if (hiddenTestFilesLabel !== null && reviewFiles.length === 0) {
+      return (
+        <div className="flex flex-wrap items-center gap-2 px-4 py-5 text-sm text-muted-foreground">
+          <p>{hiddenTestFilesLabel}</p>
+          <InlineButton onClick={() => setHideTestFiles(false)}>{gt`Show test files`}</InlineButton>
+        </div>
+      );
+    }
+    return (
+      <p className="px-4 py-5 text-sm text-muted-foreground">
+        {loadedFiles.length > 0
+          ? gt`All files are hidden.`
+          : commit === null
+            ? gt`This ${select(
+                { term },
+                {
+                  mr: "merge request",
+                  cr: "change request",
+                  other: "pull request",
+                },
+              )} has no file changes.`
+            : gt`This commit has no file changes.`}
+      </p>
     );
-  }
-
-  if (rawSlicesView !== null) {
-    return withToolbar(rawSlicesView);
-  }
-
-  const orphanThreads = detail.reviewThreads.filter((thread) => !placedThreadIds.has(thread.id));
+  })();
+  const showConversations = !exhausted || loadedFiles.length > 0 || rawPatches !== null;
+  const orphanThreads = showConversations
+    ? detail.reviewThreads.filter((thread) => !placedThreadIds.has(thread.id))
+    : [];
   const orphanFiles = new Map<string, PullRequestReviewThread[]>();
   for (const thread of orphanThreads) {
     const existing = orphanFiles.get(thread.path);
@@ -2100,42 +2111,8 @@ function PullRequestCodeTab({
       </div>
     ) : null;
 
-  if (items.length === 0 && nextCursor === null) {
-    if (hiddenTestFilesLabel !== null && reviewFiles.length === 0) {
-      return withToolbar(
-        <div className="flex flex-wrap items-center gap-2 px-4 py-5 text-sm text-muted-foreground">
-          <p>{hiddenTestFilesLabel}</p>
-          <InlineButton onClick={() => setHideTestFiles(false)}>{gt`Show test files`}</InlineButton>
-        </div>,
-        orphanConversations,
-      );
-    }
-    const noFilesMessage =
-      commit === null
-        ? gt`This ${select(
-            { term },
-            {
-              mr: "merge request",
-              cr: "change request",
-              other: "pull request",
-            },
-          )} has no file changes.`
-        : gt`This commit has no file changes.`;
-    return withToolbar(
-      <p className="px-4 py-5 text-sm text-muted-foreground">
-        {loadedFiles.length > 0 ? gt`All files are hidden.` : noFilesMessage}
-      </p>,
-      loadedFiles.length > 0 ? orphanConversations : null,
-    );
-  }
-
-  // Wait here rather than in the viewer's own placeholder, so panel focus stays on this scroller.
-  if (!workerPoolReady) {
-    return withToolbar(diffLoading);
-  }
-
-  return (
-    <PullRequestCodeLayout toolbar={toolbar} conversations={orphanConversations}>
+  const viewer =
+    status === null ? (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
           className="relative min-h-0 min-w-0 flex-1"
@@ -2229,25 +2206,26 @@ function PullRequestCodeTab({
           </FileExplorerPane>
         ) : null}
       </div>
-      {unstructured}
-    </PullRequestCodeLayout>
-  );
-}
-
-function PullRequestCodeLayout({
-  toolbar,
-  conversations,
-  children,
-}: {
-  readonly toolbar: ReactNode;
-  readonly conversations?: ReactNode;
-  readonly children: ReactNode;
-}) {
+    ) : (
+      // The status scroller and the viewer have different focus targets.
+      <div
+        key="status"
+        ref={scrollerRef}
+        tabIndex={-1}
+        data-workspace-focus-default
+        className="min-h-0 flex-1 overflow-auto outline-none"
+      >
+        {status}
+      </div>
+    );
   return (
     <div className="flex h-full min-h-0 flex-col">
       {toolbar}
-      {conversations}
-      {children}
+      {orphanConversations}
+      {viewer}
+      {status === null && rawPatches !== null ? (
+        <div className="border-t border-border/60">{rawPatches}</div>
+      ) : null}
     </div>
   );
 }

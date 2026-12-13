@@ -146,7 +146,9 @@ import {
   InlineReviewThreads,
   PendingReviewCommentCard,
   ReviewThreadCard,
+  reviewThreadDraftKey,
   toViewerSide,
+  useOpenReviewDrafts,
 } from "./PullRequestReviewAnnotation";
 import { pullRequestCompletionScope } from "./PullRequestMarkdownTextarea";
 import { getFileViewedRange, isLineInFileDiff } from "./pullRequestDiff.logic";
@@ -836,12 +838,20 @@ function PullRequestCodeTab({
   const testFileCount = loadedFiles.filter((file) =>
     isTestChangedFile(resolveFileDiffPath(file)),
   ).length;
-  // A filter never hides the file being jumped to or one holding unsent review comments.
+  const openReviewDrafts = useOpenReviewDrafts();
+  const commentPaths = new Set(pendingComments.map((comment) => comment.path));
+  if ((hideTestFiles || hideViewedFiles) && openReviewDrafts.size > 0) {
+    for (const thread of detail.reviewThreads) {
+      if (openReviewDrafts.has(reviewThreadDraftKey(environmentId, reference, thread.id))) {
+        commentPaths.add(thread.path);
+      }
+    }
+  }
   const isPinned = (path: string) =>
     path === revealRequest?.path ||
     path === linkPath ||
     path === draft?.path ||
-    pendingComments.some((comment) => comment.path === path);
+    commentPaths.has(path);
   const reviewFiles = hideTestFiles
     ? loadedFiles.filter((file) => {
         const path = resolveFileDiffPath(file);
@@ -1124,21 +1134,21 @@ function PullRequestCodeTab({
 
   const setFileViewed = (fileKey: string, viewed: boolean, extendRange: boolean) => {
     // Include files hidden as viewed: the Shift-click anchor is usually one of them.
-    const rangeFiles = reviewFiles.map((file) => ({
-      fileKey: buildFileDiffRenderKey(file),
-      foldKey: buildFileDiffFoldKey(file),
-      path: resolveFileDiffPath(file),
-      fileDiff: file,
-    }));
-    const range = getFileViewedRange(rangeFiles, fileKey, extendRange ? lastViewedFileKey : null);
+    const range = getFileViewedRange(
+      reviewFiles,
+      fileKey,
+      extendRange ? lastViewedFileKey : null,
+      buildFileDiffRenderKey,
+    );
     setLastViewedFileKey(fileKey);
     for (const file of range) {
+      const path = resolveFileDiffPath(file);
       // A commit's diff names that commit's version of the file, not the head's.
-      setViewed(file.path, viewed, commit === null ? file.fileDiff.newObjectId : undefined);
-    }
-    for (const file of range) {
-      const collapsed = foldGroup(file.path).override === null ? undefined : viewed;
-      setFoldChoices(file.path, (current) => withFileDiffFold(current, file.foldKey, collapsed));
+      setViewed(path, viewed, commit === null ? file.newObjectId : undefined);
+      const collapsed = foldGroup(path).override === null ? undefined : viewed;
+      setFoldChoices(path, (current) =>
+        withFileDiffFold(current, buildFileDiffFoldKey(file), collapsed),
+      );
     }
   };
   const fileViewedToggle = {
@@ -1869,36 +1879,24 @@ function PullRequestCodeTab({
           </SharedTooltipTrigger>
         ) : null}
         {testFileCount > 0 ? (
-          <SharedTooltipTrigger
-            render={
-              <Toggle
-                aria-label={gt`Hide test files`}
-                variant="ghost"
-                size="sm"
-                pressed={hideTestFiles}
-                onPressedChange={(pressed) => setHideTestFiles(Boolean(pressed))}
-              />
-            }
-            label={hideTestFiles ? gt`Show test files` : gt`Hide test files`}
+          <FileFilterToggle
+            hideLabel={gt`Hide test files`}
+            showLabel={gt`Show test files`}
+            pressed={hideTestFiles}
+            onPressedChange={setHideTestFiles}
           >
             <FlaskConicalOffIcon className="size-3.5" />
-          </SharedTooltipTrigger>
+          </FileFilterToggle>
         ) : null}
-        {viewedFileCount > 0 || hideViewedFiles ? (
-          <SharedTooltipTrigger
-            render={
-              <Toggle
-                aria-label={gt`Hide viewed files`}
-                variant="ghost"
-                size="sm"
-                pressed={hideViewedFiles}
-                onPressedChange={(pressed) => setHideViewedFiles(Boolean(pressed))}
-              />
-            }
-            label={hideViewedFiles ? gt`Show viewed files` : gt`Hide viewed files`}
+        {filesViewedEnabled && (viewedCount > 0 || hideViewedFiles) ? (
+          <FileFilterToggle
+            hideLabel={gt`Hide viewed files`}
+            showLabel={gt`Show viewed files`}
+            pressed={hideViewedFiles}
+            onPressedChange={setHideViewedFiles}
           >
             <EyeOffIcon className="size-3.5" />
-          </SharedTooltipTrigger>
+          </FileFilterToggle>
         ) : null}
         {fileKeys.length > 0 ? (
           <SharedTooltipTrigger
@@ -1988,9 +1986,8 @@ function PullRequestCodeTab({
     revealLink();
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- retries the reveal as diff pages and viewer items arrive
   }, [revealUrl, pendingLinkPath, canLoadNextSlice, items]);
-  const withToolbar = (body: ReactNode) => (
-    <div className="flex h-full min-h-0 flex-col">
-      {toolbar}
+  const withToolbar = (body: ReactNode, conversations?: ReactNode) => (
+    <PullRequestCodeLayout toolbar={toolbar} conversations={conversations}>
       {/* Keyed so the diff replaces this node: a reused one keeps focus without its tabIndex. */}
       <div
         key="status"
@@ -2001,7 +1998,7 @@ function PullRequestCodeTab({
       >
         {body}
       </div>
-    </div>
+    </PullRequestCodeLayout>
   );
 
   const term = changeRequestTermKind(sourceControlClients.get(detail.provider).changeRequest);
@@ -2106,15 +2103,11 @@ function PullRequestCodeTab({
   if (items.length === 0 && nextCursor === null) {
     if (hiddenTestFilesLabel !== null && reviewFiles.length === 0) {
       return withToolbar(
-        <>
-          {orphanConversations}
-          <div className="flex flex-wrap items-center gap-2 px-4 py-5 text-sm text-muted-foreground">
-            <p>{hiddenTestFilesLabel}</p>
-            <InlineButton onClick={() => setHideTestFiles(false)}>
-              {gt`Show test files`}
-            </InlineButton>
-          </div>
-        </>,
+        <div className="flex flex-wrap items-center gap-2 px-4 py-5 text-sm text-muted-foreground">
+          <p>{hiddenTestFilesLabel}</p>
+          <InlineButton onClick={() => setHideTestFiles(false)}>{gt`Show test files`}</InlineButton>
+        </div>,
+        orphanConversations,
       );
     }
     const noFilesMessage =
@@ -2129,12 +2122,10 @@ function PullRequestCodeTab({
           )} has no file changes.`
         : gt`This commit has no file changes.`;
     return withToolbar(
-      <>
-        {orphanConversations}
-        <p className="px-4 py-5 text-sm text-muted-foreground">
-          {loadedFiles.length > 0 ? gt`All files are hidden.` : noFilesMessage}
-        </p>
-      </>,
+      <p className="px-4 py-5 text-sm text-muted-foreground">
+        {loadedFiles.length > 0 ? gt`All files are hidden.` : noFilesMessage}
+      </p>,
+      loadedFiles.length > 0 ? orphanConversations : null,
     );
   }
 
@@ -2144,9 +2135,7 @@ function PullRequestCodeTab({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      {toolbar}
-      {orphanConversations}
+    <PullRequestCodeLayout toolbar={toolbar} conversations={orphanConversations}>
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
           className="relative min-h-0 min-w-0 flex-1"
@@ -2241,7 +2230,56 @@ function PullRequestCodeTab({
         ) : null}
       </div>
       {unstructured}
+    </PullRequestCodeLayout>
+  );
+}
+
+function PullRequestCodeLayout({
+  toolbar,
+  conversations,
+  children,
+}: {
+  readonly toolbar: ReactNode;
+  readonly conversations?: ReactNode;
+  readonly children: ReactNode;
+}) {
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      {toolbar}
+      {conversations}
+      {children}
     </div>
+  );
+}
+
+function FileFilterToggle({
+  hideLabel,
+  showLabel,
+  pressed,
+  onPressedChange,
+  children,
+}: {
+  readonly hideLabel: string;
+  readonly showLabel: string;
+  readonly pressed: boolean;
+  readonly onPressedChange: (pressed: boolean) => void;
+  readonly children: ReactNode;
+}) {
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Toggle
+          aria-label={hideLabel}
+          variant="ghost"
+          size="sm"
+          pressed={pressed}
+          onPressedChange={onPressedChange}
+        />
+      }
+      label={pressed ? showLabel : hideLabel}
+    >
+      {children}
+    </SharedTooltipTrigger>
   );
 }
 

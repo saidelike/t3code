@@ -34,8 +34,9 @@ describe("getFileViewedRange", () => {
   const files = ["c.ts", "a.ts", "b.ts", "d.ts"].map((fileKey) => ({ fileKey }));
 
   it("includes both endpoints in displayed order in either direction", () => {
-    expect(getFileViewedRange(files, "b.ts", "c.ts")).toEqual(files.slice(0, 3));
-    expect(getFileViewedRange(files, "c.ts", "b.ts")).toEqual(files.slice(0, 3));
-    expect(getFileViewedRange(files, "a.ts", "a.ts")).toEqual([files[1]]);
+    const key = (file: (typeof files)[number]) => file.fileKey;
+    expect(getFileViewedRange(files, "b.ts", "c.ts", key)).toEqual(files.slice(0, 3));
+    expect(getFileViewedRange(files, "c.ts", "b.ts", key)).toEqual(files.slice(0, 3));
+    expect(getFileViewedRange(files, "a.ts", "a.ts", key)).toEqual([files[1]]);
   });
 });

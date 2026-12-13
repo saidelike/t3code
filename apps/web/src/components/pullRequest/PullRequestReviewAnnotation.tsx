@@ -53,6 +53,27 @@ const NO_REPLY: UnsentReply = { text: "", open: false };
 // A send that finishes after such a remount clears the reply the new card shows.
 const unsentReplies = new Map<string, UnsentReply>();
 const unsentReplyListeners = new Set<() => void>();
+let openReviewDrafts: ReadonlySet<string> = new Set();
+
+export function reviewThreadDraftKey(
+  environmentId: EnvironmentId,
+  reference: PullRequestRef,
+  threadId: string,
+) {
+  return JSON.stringify([
+    environmentId,
+    reference.projectId,
+    reference.host ?? null,
+    reference.repository,
+    reference.number,
+    threadId,
+  ]);
+}
+
+export function useOpenReviewDrafts() {
+  return useSyncExternalStore(subscribeUnsentReplies, () => openReviewDrafts);
+}
+
 const subscribeUnsentReplies = (listener: () => void) => {
   unsentReplyListeners.add(listener);
   return () => {
@@ -63,6 +84,13 @@ const keepUnsentReply = (key: string, change: Partial<UnsentReply>) => {
   const next = { ...(unsentReplies.get(key) ?? NO_REPLY), ...change };
   if (next.text === "" && !next.open && !next.edit) unsentReplies.delete(key);
   else unsentReplies.set(key, next);
+  const isOpen = next.open || next.edit != null;
+  if (openReviewDrafts.has(key) !== isOpen) {
+    const drafts = new Set(openReviewDrafts);
+    if (isOpen) drafts.add(key);
+    else drafts.delete(key);
+    openReviewDrafts = drafts;
+  }
   for (const listener of unsentReplyListeners) listener();
 };
 
@@ -260,14 +288,7 @@ export function ReviewThreadCard({
 }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(hidden !== undefined || !thread.isResolved);
-  const replyKey = JSON.stringify([
-    environmentId,
-    reference.projectId,
-    reference.host ?? null,
-    reference.repository,
-    reference.number,
-    thread.id,
-  ]);
+  const replyKey = reviewThreadDraftKey(environmentId, reference, thread.id);
   const {
     text: reply,
     open: replying,
